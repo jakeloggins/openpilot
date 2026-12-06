@@ -21,10 +21,10 @@ jobs:
       INSTALL_BRANCH: carnival-2026-test
       BASELINE_BRANCH: carnival-2026-baseline
       # Complete reviewed recognition + camera-SCC routing + regression-test tree.
-      # Patch SHA256: ce4afed9be74f0d078ea08d20e6338649f5508f3bf6f37f6131e7ec1bd0ff299
-      EXPECTED_OPENDBC_TREE: e3f07588597ec4a315aa070578313db6f6718bf7
+      # Patch SHA256: 41fbf444bdf6acb287d5969404e77e578f78b6bedddcbbed012c1e34cb711517
+      EXPECTED_OPENDBC_TREE: f634645657d2cc9a3d0c78a7f7de4762c8719f43
       EXPECTED_INTERFACE_BLOB: 6dd4180198b57f67081fb82ae9459dec6a56a161
-      EXPECTED_TEST_BLOB: 003c184e3bd3146a89e58deac2e58d825fa61685
+      EXPECTED_TEST_BLOB: 0060a2b872049334dc115036ad0d086225ce49ff
       EXPECTED_FIRMWARE_BLOB: e5bd769133df139dfccfde10ec9f874f209b6076
     steps:
       - name: Require the owner's public fork and default branch
