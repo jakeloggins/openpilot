@@ -1,0 +1,210 @@
+name: Create Carnival test and rollback branches
+
+"on":
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: carnival-install-branch
+  cancel-in-progress: false
+
+jobs:
+  create:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      SOURCE_BASE: 7ac3e05ae6e7f9f244696a2fa9ce5e08e71b7923
+      OPENDBC_BASE: 5c82036a81b5598e376e7d4ebdcf6adc79844f91
+      OPENDBC_BRANCH: carnival-2026-lxs
+      INSTALL_BRANCH: carnival-2026-test
+      BASELINE_BRANCH: carnival-2026-baseline
+      # Complete reviewed recognition + camera-SCC routing + regression-test tree.
+      # Patch SHA256: ce4afed9be74f0d078ea08d20e6338649f5508f3bf6f37f6131e7ec1bd0ff299
+      EXPECTED_OPENDBC_TREE: e3f07588597ec4a315aa070578313db6f6718bf7
+      EXPECTED_INTERFACE_BLOB: 6dd4180198b57f67081fb82ae9459dec6a56a161
+      EXPECTED_TEST_BLOB: 003c184e3bd3146a89e58deac2e58d825fa61685
+      EXPECTED_FIRMWARE_BLOB: e5bd769133df139dfccfde10ec9f874f209b6076
+    steps:
+      - name: Require the owner's public fork and default branch
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+          repo = event['repository']
+          assert os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch', 'Run manually from Actions.'
+          assert os.environ['GITHUB_REPOSITORY'] == 'jakeloggins/openpilot', 'Wrong repository.'
+          assert os.environ['GITHUB_ACTOR'] == 'jakeloggins', 'Only jakeloggins may run this workflow.'
+          assert os.environ['GITHUB_TRIGGERING_ACTOR'] == 'jakeloggins', 'Only the owner may rerun this workflow.'
+          assert repo['owner']['login'] == 'jakeloggins' and repo['fork'] and not repo['private'], 'A public personal fork is required.'
+          assert os.environ['GITHUB_REF'] == 'refs/heads/' + repo['default_branch'], 'Run the workflow from the default branch.'
+          PY
+
+      # Current official release v7.0.1, verified 2026-12-06. Full immutable SHA.
+      - name: Read the pinned sunnypilot source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: sunnypilot/sunnypilot
+          ref: ${{ env.SOURCE_BASE }}
+          path: source
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout: .gitmodules
+          sparse-checkout-cone-mode: false
+          submodules: false
+          lfs: false
+          persist-credentials: false
+
+      - name: Read the public firmware branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: jakeloggins/opendbc
+          ref: ${{ env.OPENDBC_BRANCH }}
+          path: firmware
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: opendbc/sunnypilot/car/hyundai/fingerprints_ext.py
+          sparse-checkout-cone-mode: false
+          submodules: false
+          lfs: false
+          persist-credentials: false
+
+      - name: Verify the exact patch and prepare the install tree
+        id: prepare
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+
+          workspace = Path(os.environ['GITHUB_WORKSPACE'])
+          source, firmware = workspace / 'source', workspace / 'firmware'
+          temp = Path(os.environ['RUNNER_TEMP'])
+          sp_base, db_base = os.environ['SOURCE_BASE'], os.environ['OPENDBC_BASE']
+          expected_files = {
+              'opendbc/car/hyundai/interface.py': ('10\t0', os.environ['EXPECTED_INTERFACE_BLOB']),
+              'opendbc/car/hyundai/tests/test_hyundai.py': ('78\t1', os.environ['EXPECTED_TEST_BLOB']),
+              'opendbc/sunnypilot/car/hyundai/fingerprints_ext.py': ('2\t0', os.environ['EXPECTED_FIRMWARE_BLOB']),
+          }
+
+          def git(repo, *args, data=None, env=None):
+              return subprocess.check_output(['git', '-C', str(repo), *args], input=data, env=env).decode().strip()
+
+          assert git(source, 'rev-parse', 'HEAD') == sp_base, 'Wrong source revision.'
+          db_sha = git(firmware, 'rev-parse', 'HEAD')
+          git(firmware, 'merge-base', '--is-ancestor', db_base, db_sha)
+          assert db_sha != db_base, 'The firmware branch has no patch.'
+          assert git(firmware, 'rev-parse', db_sha + '^{tree}') == os.environ['EXPECTED_OPENDBC_TREE'], 'opendbc tree differs from the reviewed compatibility change.'
+          assert git(firmware, 'diff', '--numstat', db_base, db_sha).splitlines() == [counts + '\t' + path for path, (counts, _) in expected_files.items()], 'Unexpected files or change sizes.'
+          for path, (_, expected_blob) in expected_files.items():
+              assert git(firmware, 'rev-parse', db_sha + ':' + path) == expected_blob, 'Unexpected file: ' + path
+              assert git(firmware, 'ls-tree', db_sha, path).startswith('100644 blob '), 'Unexpected file mode: ' + path
+          assert git(source, 'ls-tree', sp_base, 'opendbc_repo') == '160000 commit ' + db_base + '\topendbc_repo', 'Unexpected original submodule pin.'
+
+          original = subprocess.check_output(['git', '-C', str(source), 'show', sp_base + ':.gitmodules'])
+          old_url = b'https://github.com/sunnypilot/opendbc.git'
+          new_url = b'https://github.com/jakeloggins/opendbc.git'
+          assert original.count(old_url) == 1, 'Unexpected .gitmodules layout.'
+          updated = original.replace(old_url, new_url)
+          modules = temp / 'carnival.gitmodules'
+          modules.write_bytes(updated)
+          assert git(source, 'config', '-f', str(modules), 'submodule.opendbc.path') == 'opendbc_repo'
+          assert git(source, 'config', '-f', str(modules), 'submodule.opendbc.url') == new_url.decode()
+
+          # Keep the application source pinned; only the reviewed submodule and
+          # its public URL change. No device setting or safety code is changed.
+          entries = [
+              {'path': '.gitmodules', 'mode': '100644', 'type': 'blob', 'content': updated.decode()},
+              {'path': 'opendbc_repo', 'mode': '160000', 'type': 'commit', 'sha': db_sha},
+          ]
+          index = temp / 'carnival-install.index'
+          index.unlink(missing_ok=True)
+          index_env = {**os.environ, 'GIT_INDEX_FILE': str(index)}
+          git(source, 'read-tree', sp_base, env=index_env)
+          blob = git(source, 'hash-object', '-w', '--stdin', data=updated)
+          git(source, 'update-index', '--cacheinfo', '100644,' + blob + ',.gitmodules', env=index_env)
+          git(source, 'update-index', '--cacheinfo', '160000,' + db_sha + ',opendbc_repo', env=index_env)
+          tree = git(source, 'write-tree', env=index_env)
+          assert git(source, 'diff', '--name-only', sp_base, tree).splitlines() == ['.gitmodules', 'opendbc_repo']
+          # Starting from the pinned tree also excludes this helper workflow.
+          payload = {'source': sp_base, 'opendbc': db_sha, 'expected_tree': tree,
+                     'base_tree': git(source, 'rev-parse', sp_base + '^{tree}'), 'entries': entries}
+          (temp / 'carnival-install.json').write_text(json.dumps(payload))
+          print('Validated opendbc commit:', db_sha)
+          print('Validated install tree:', tree)
+          PY
+
+      - name: Create branches without updating any existing ref
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.error, urllib.request
+          from pathlib import Path
+
+          repo = 'jakeloggins/openpilot'
+          payload = json.loads((Path(os.environ['RUNNER_TEMP']) / 'carnival-install.json').read_text())
+          install, baseline = os.environ['INSTALL_BRANCH'], os.environ['BASELINE_BRANCH']
+
+          def api(method, path, body=None, missing_ok=False):
+              request = urllib.request.Request('https://api.github.com/repos/' + repo + path,
+                  data=None if body is None else json.dumps(body).encode(), method=method,
+                  headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
+                           'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json',
+                           'X-GitHub-Api-Version': '2026-03-10'})
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as error:
+                  if missing_ok and error.code == 404:
+                      return None
+                  try:
+                      detail = json.load(error).get('message', '')
+                  except (ValueError, OSError, AttributeError):
+                      detail = ''
+                  raise RuntimeError(f'GitHub {method} {path} failed (HTTP {error.code}): {detail}. No existing branch will be overwritten.') from None
+
+          def get_ref(branch):
+              return api('GET', '/git/ref/heads/' + branch, missing_ok=True)
+
+          def create_ref(branch, sha):
+              # POST creates only; deliberately no PATCH/update-ref/force push.
+              return api('POST', '/git/refs', {'ref': 'refs/heads/' + branch, 'sha': sha})
+
+          metadata = api('GET', '')
+          assert metadata['full_name'] == repo and metadata['fork'] and not metadata['private'], 'Wrong destination fork.'
+          api('GET', '/git/commits/' + payload['source'])
+          old_baseline, old_install = get_ref(baseline), get_ref(install)
+          if old_baseline:
+              assert old_baseline['object']['sha'] == payload['source'], 'Existing baseline differs; refusing to overwrite it.'
+          if old_install:
+              commit = api('GET', '/git/commits/' + old_install['object']['sha'])
+              assert commit['tree']['sha'] == payload['expected_tree'], 'Existing install branch differs; refusing to overwrite it.'
+              assert [p['sha'] for p in commit['parents']] == [payload['source']], 'Existing install branch has unexpected history.'
+              install_sha = old_install['object']['sha']
+          else:
+              tree = api('POST', '/git/trees', {'base_tree': payload['base_tree'], 'tree': payload['entries']})
+              assert tree['sha'] == payload['expected_tree'], 'GitHub tree does not match the locally verified tree.'
+              commit = api('POST', '/git/commits', {
+                  'message': 'Use reviewed 2026 Carnival LXS recognition and camera-SCC routing\n\nopendbc: ' + payload['opendbc'],
+                  'tree': tree['sha'], 'parents': [payload['source']]})
+              install_sha = commit['sha']
+          if not old_baseline:
+              create_ref(baseline, payload['source'])
+          if not old_install:
+              create_ref(install, install_sha)
+          summary = (
+              '## Carnival branches ready\n\n'
+              f'- Install branch: https://github.com/{repo}/tree/{install}\n'
+              f'- Install commit: `{install_sha}`\n'
+              f'- Firmware commit: `{payload["opendbc"]}`\n'
+              f'- Unchanged baseline: https://github.com/{repo}/tree/{baseline}\n\n'
+              'This creates source branches; it does not install software. Use the parked validation guide before any driving test.\n')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as output:
+              output.write(summary)
+          print(summary)
+          PY
