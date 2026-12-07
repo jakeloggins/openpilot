@@ -1,0 +1,186 @@
+# Coverage repair: verifies the corrected source tree and retains the existing RX branch ancestry.
+# Copy this complete file into jakeloggins/openpilot's default branch.
+# Manual helper: creates only carnival-2026-rxcheck; never updates existing refs.
+name: Create Carnival RX-check app branch
+
+"on":
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: carnival-rxcheck-app
+  cancel-in-progress: false
+
+jobs:
+  create:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      DESTINATION_REPOSITORY: jakeloggins/openpilot
+    steps:
+      - name: Require the owner and default branch
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          repo = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())['repository']
+          assert os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch', 'Run manually from Actions.'
+          assert os.environ['GITHUB_REPOSITORY'] == os.environ['DESTINATION_REPOSITORY'], 'Wrong repository.'
+          assert os.environ['GITHUB_ACTOR'] == 'jakeloggins', 'Only jakeloggins may run this helper.'
+          assert os.environ['GITHUB_TRIGGERING_ACTOR'] == 'jakeloggins', 'Only the owner may rerun it.'
+          assert repo['full_name'] == os.environ['DESTINATION_REPOSITORY'], 'Wrong event repository.'
+          assert repo['owner']['login'] == 'jakeloggins' and repo['fork'] and not repo['private'], 'Use your public personal fork.'
+          assert os.environ['GITHUB_REF'] == 'refs/heads/' + repo['default_branch'], 'Run from the default branch.'
+          PY
+
+      - name: Read the exact existing source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: jakeloggins/openpilot
+          ref: 397f4864d2f7ab9fd5b65d338965ce27459fa4d3
+          path: source
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout: |
+            .gitmodules
+          sparse-checkout-cone-mode: false
+          submodules: false
+          lfs: false
+          persist-credentials: false
+
+      - name: Read the prepared RX-check source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: jakeloggins/opendbc
+          ref: carnival-2026-rxcheck
+          path: firmware
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: |
+            opendbc/safety/modes/hyundai_canfd.h
+            opendbc/safety/tests/test_hyundai_canfd.py
+          sparse-checkout-cone-mode: false
+          submodules: false
+          lfs: false
+          persist-credentials: false
+
+      - name: Prepare and verify the exact reviewed tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+          workspace, temp = Path(os.environ['GITHUB_WORKSPACE']), Path(os.environ['RUNNER_TEMP'])
+          source, firmware = workspace / 'source', workspace / 'firmware'
+          base = '397f4864d2f7ab9fd5b65d338965ce27459fa4d3'
+          db_base = 'b875a5105d479d44d448964f27b9d4ab56ab8f8c'
+          def git(repo, *args, env=None):
+              return subprocess.check_output(['git', '-C', str(repo), *args], env=env).decode().strip()
+          assert git(source, 'rev-parse', 'HEAD') == base, 'Wrong application base.'
+          assert git(source, 'rev-parse', base + '^{tree}') == '25e4a96713ac7fe4849820984fa3a44a6484a753', 'Wrong application tree.'
+          assert git(source, 'ls-tree', base, 'opendbc_repo') == '160000 commit ' + db_base + '\topendbc_repo', 'Unexpected old opendbc pin.'
+          assert git(source, 'ls-tree', base, '.gitmodules') == '100644 blob be8f90af0ecc31ddfd1c98cf0b34a88b5b316afd\t.gitmodules', 'Unexpected submodule URLs.'
+          db_sha = git(firmware, 'rev-parse', 'HEAD')
+          reviewed_rx = 'a97688fec7266d36bbf7bf5e5603d21ebcf19dd0'
+          # A browser correction adds commits to the already reviewed RX branch.
+          # Check ancestry and exact contents rather than requiring one direct parent.
+          for ancestor in (db_base, reviewed_rx):
+              result = subprocess.run(['git', '-C', str(firmware), 'merge-base', '--is-ancestor', ancestor, db_sha],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              assert result.returncode == 0, 'RX branch must retain the reviewed compatibility and RX commits.'
+          assert git(firmware, 'rev-parse', db_sha + '^{tree}') == '1cb19f70530dd130f0fcbce88620d29a850b7545', 'RX branch differs from the reviewed combined tree.'
+          expected = {
+              'opendbc/safety/modes/hyundai_canfd.h': ('100644', 'a2d334b0713dfc8ae8b4f504e7e497f1c009de2b'),
+              'opendbc/safety/tests/test_hyundai_canfd.py': ('100755', 'f1763c7cbd5c383e894c4f62e4dd707c7ae8ecd5'),
+          }
+          assert git(firmware, 'diff', '--name-only', db_base, db_sha).splitlines() == list(expected), 'Unexpected files in RX branch.'
+          for path, (mode, blob) in expected.items():
+              assert git(firmware, 'ls-tree', db_sha, path) == mode + ' blob ' + blob + '\t' + path, 'Wrong mode/blob: ' + path
+          index = temp / 'carnival-rx-app.index'
+          index.unlink(missing_ok=True)
+          index_env = {**os.environ, 'GIT_INDEX_FILE': str(index)}
+          git(source, 'read-tree', base, env=index_env)
+          git(source, 'update-index', '--cacheinfo', '160000,' + db_sha + ',opendbc_repo', env=index_env)
+          tree = git(source, 'write-tree', env=index_env)
+          assert git(source, 'diff', '--name-only', base, tree).splitlines() == ['opendbc_repo'], 'Application changes exceed the single submodule pin.'
+          assert git(source, 'ls-tree', tree, '.gitmodules') == git(source, 'ls-tree', base, '.gitmodules')
+          payload = {'base': base, 'base_tree': git(source, 'rev-parse', base + '^{tree}'), 'expected_tree': tree,
+                     'entries': [{'path': 'opendbc_repo', 'mode': '160000', 'type': 'commit', 'sha': db_sha}], 'opendbc': db_sha,
+                     'message': 'Use coverage-corrected Carnival RX source for parked diagnostic validation\n\nopendbc: ' + db_sha + '\nCruise cancellation remains unresolved. This is not approval for an engaged driving test.\n\nAssisted-by: ChatGPT'}
+          (temp / 'carnival-rx-branch.json').write_text(json.dumps(payload))
+          print('Verified opendbc commit:', db_sha)
+          print('Verified application tree:', tree)
+          PY
+
+      - name: Create the branch or reuse an identical result
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.error, urllib.request
+          from pathlib import Path
+          
+          def github_api(method, path, body=None, missing_ok=False):
+              repo = os.environ['DESTINATION_REPOSITORY']
+              request = urllib.request.Request('https://api.github.com/repos/' + repo + path,
+                  data=None if body is None else json.dumps(body).encode(), method=method,
+                  headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
+                           'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json',
+                           'X-GitHub-Api-Version': '2026-03-10'})
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as error:
+                  if missing_ok and error.code == 404:
+                      return None
+                  try:
+                      detail = json.load(error).get('message', '')
+                  except (ValueError, OSError, AttributeError):
+                      detail = ''
+                  raise RuntimeError(f'GitHub {method} {path} failed (HTTP {error.code}): {detail}. No existing branch is overwritten by this helper.') from None
+          
+          def publish_branch(api, repo, branch, payload):
+              metadata = api('GET', '')
+              assert metadata['full_name'] == repo and metadata['fork'] and not metadata['private'], 'Wrong destination fork.'
+              parent = api('GET', '/git/commits/' + payload['base'])
+              assert parent['tree']['sha'] == payload['base_tree'], 'Destination base tree differs.'
+              existing = api('GET', '/git/ref/heads/' + branch, missing_ok=True)
+              if existing:
+                  assert existing['object']['type'] == 'commit', 'Existing ref is not a commit.'
+                  commit = api('GET', '/git/commits/' + existing['object']['sha'])
+                  assert commit['tree']['sha'] == payload['expected_tree'], 'Existing RX branch differs; stop. This helper will not overwrite it.'
+                  assert [p['sha'] for p in commit['parents']] == [payload['base']], 'Existing RX branch has different history; stop.'
+                  return existing['object']['sha'], True
+              tree = api('POST', '/git/trees', {'base_tree': payload['base_tree'], 'tree': payload['entries']})
+              assert tree['sha'] == payload['expected_tree'], 'GitHub returned a different tree.'
+              commit = api('POST', '/git/commits', {'message': payload['message'], 'tree': tree['sha'], 'parents': [payload['base']]})
+              assert commit['tree']['sha'] == payload['expected_tree'] and [p['sha'] for p in commit['parents']] == [payload['base']], 'Unexpected created commit.'
+              created = api('POST', '/git/refs', {'ref': 'refs/heads/' + branch, 'sha': commit['sha']})
+              assert created['ref'] == 'refs/heads/' + branch and created['object']['sha'] == commit['sha'], 'Unexpected created reference.'
+              return commit['sha'], False
+          
+          if __name__ == '__main__':
+              repo, branch = os.environ['DESTINATION_REPOSITORY'], 'carnival-2026-rxcheck'
+              payload = json.loads((Path(os.environ['RUNNER_TEMP']) / 'carnival-rx-branch.json').read_text())
+              commit, reused = publish_branch(github_api, repo, branch, payload)
+              summary = ('## Carnival RX branch ready for parked diagnostics\n\n'
+                         + f'- Branch: https://github.com/{repo}/tree/{branch}\n'
+                         + f'- Commit: `{commit}`\n'
+                         + f'- Verified tree: `{payload["expected_tree"]}`\n'
+                         + f'- Matching existing branch reused: `{reused}`\n')
+              if 'opendbc' in payload:
+                  summary += f'- Pinned opendbc commit: `{payload["opendbc"]}`\n'
+                  summary += '- Application diff: https://github.com/jakeloggins/openpilot/compare/carnival-2026-test...carnival-2026-rxcheck\n'
+              summary += ('- Existing internal PR: https://github.com/jakeloggins/opendbc/pull/1\n\n'
+                          'This helper creates source only. The existing test/baseline branches and upstream PR are unchanged. '
+                          'Cruise cancellation is unresolved: use the parked diagnostic guide; this is not ready for an engaged driving test. '
+                          'Continue using the existing internal PR #1; keep it draft and unmerged. This helper creates no PR.\n')
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as output:
+                  output.write(summary)
+              print(summary)
+          PY
